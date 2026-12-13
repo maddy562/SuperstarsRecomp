@@ -22,12 +22,9 @@
 ---
 
 > [!NOTE]
-> **About this fork (`v0.5.3` GPU Hang Fixes):** This fork of [Buguinha0202/SuperstarsRecomp](https://github.com/Buguinha0202/SuperstarsRecomp) packages ready-to-download builds fixing the `VK_ERROR_DEVICE_LOST` / GPU hang crashes in minigames and boards (issues #7, #9–#14, #18–#21):
-> - **Fixes uninitialized bindless descriptor array reads (`nvn_spirv_patch.cpp`, `nvn_pipeline.cpp`):** Lit MPS shaders declare five 4,096-element bindless arrays (`fp_*_cb0_40000000[4096]`), but only element `[0]` was written, causing GPU MMU page faults (`nvlddmkm Event ID 153` / `VK_ERROR_DEVICE_LOST`) whenever a light indexed `>= 1` and exhausting the descriptor pool (#20). Collapses unpopulated descriptor arrays to length `1` / index `0`.
-> - Includes upstream commit `85c5db2` fixing the `120×68` tiled light-list storage image (aliasing, integer storage-image patching, barriers, pixel interlock, persistent fragment SSBOs, and unscaled tile grid).
-> - Fixes the temporal upscaler `g_depth_hint` use-after-free (`nvn_temporal.cpp`, `nvn_pipeline.cpp`), cleans up cached `g_unorm_views` on image destruction/release (`nvn_fsr.cpp`, `nvn_fxaa.cpp`, `nvn_framegen.cpp`, `nvn_temporal.cpp`, #13), and increases per-type descriptor pool limits (`nvn_vk.cpp`).
->
-> *Upgrading from an earlier version? Delete `data/pipelines_*.bin` and `data/pipeline_keys_*.bin` so shaders recompile cleanly.*
+> **About this fork (`v0.5.4`):** This fork of [Buguinha0202/SuperstarsRecomp](https://github.com/Buguinha0202/SuperstarsRecomp) includes:
+> - **`v0.5.4`:** Fixes fullscreen (`F11`) CAS sharpening double-gamma color/contrast shift (`nvn_fsr.cpp`), adds an in-game PC profile selector for `nn::account::ShowUserSelector` with multi-profile save support so clicking **Guest** in offline multiplayer no longer softlocks (`svc_account.cpp`, `overlay.cpp`, `hle_fs.cpp`), and enables controller hot-plug detection via live `NpadStyleSetUpdateEvent` signaling (`hle_hid.cpp`).
+> - **`v0.5.3`:** Fixes `VK_ERROR_DEVICE_LOST` / `nvlddmkm 153` GPU hangs in minigames and boards (uninitialized 4,096-element bindless descriptor arrays in `nvn_spirv_patch.cpp` / `nvn_pipeline.cpp`, upstream `85c5db2`, `g_depth_hint` UAF, `g_unorm_views` cleanup, and descriptor pool limits).
 
 ---
 

@@ -70,9 +70,23 @@ struct SwkbdState {
     size_t max_chars = 32;
     uint64_t last_frame_ns = 0;
 } g_swkbd;
-// Input goes to the overlay: the menu is open, a screen is shown, the software keyboard is active, or crash recovery / shader prep is running.
+std::atomic<bool> g_user_select_active{false};
+std::mutex g_user_select_mu;
+std::condition_variable g_user_select_cv;
+struct UserSelectState {
+    bool done = false;
+    bool focus_window = false;
+    bool allow_create = true;
+    UserSelectAction action = UserSelectAction::Cancel;
+    std::vector<UserSelectEntry> users;
+    uint64_t selected_lo = 0;
+    uint64_t selected_hi = 0;
+    uint64_t last_frame_ns = 0;
+} g_user_select;
+std::atomic<uint64_t> g_drain_buttons{0};
+// Input goes to the overlay: the menu is open, a screen is shown, the software keyboard or profile selector is active, or crash recovery / shader prep is running.
 bool taking_input() {
-    return g_open || g_screen.load() || g_swkbd_active.load() || progress_wanted() ||
+    return g_open || g_screen.load() || g_swkbd_active.load() || g_user_select_active.load() || progress_wanted() ||
            crash_recovery::has_pending_crash();
 }
 std::atomic<bool> g_metrics{false};
@@ -596,7 +610,13 @@ void filter_pad(plat::PadState& p) {
         if (pressed & plat::kR) g_tab_request = (g_tab + 1) % menu_tab_count();
     }
     g_previous_buttons = p.buttons;
-    if (taking_input() || combo_now) p = plat::PadState{};
+    if (taking_input() || combo_now) {
+        p = plat::PadState{};
+    } else if (uint64_t drain = g_drain_buttons.load(std::memory_order_relaxed)) {
+        drain &= p.buttons;
+        g_drain_buttons.store(drain, std::memory_order_relaxed);
+        p.buttons &= ~drain;
+    }
 }
 
 void presented(uint64_t now_ns) {
@@ -705,9 +725,9 @@ void speedrun_tick(double game_seconds, double wall_seconds, bool game_paused) {
 }
 
 bool frame_wanted() {
-    return g_open || g_screen.load() || g_swkbd_active.load() || crash_recovery::has_pending_crash() ||
-           g_metrics || speedrun_timer_wanted() || g_input_frames > 0 || g_fading || progress_wanted() ||
-           ui::notices_active();
+    return g_open || g_screen.load() || g_swkbd_active.load() || g_user_select_active.load() ||
+           crash_recovery::has_pending_crash() || g_metrics || speedrun_timer_wanted() || g_input_frames > 0 ||
+           g_fading || progress_wanted() || ui::notices_active();
 }
 
 void draw_crash_modal(float h) {
@@ -1058,6 +1078,154 @@ bool show_swkbd(const std::string& title, const std::string& initial_utf8, size_
     return ok;
 }
 
+void draw_user_selector(float h) {
+    if (!g_user_select_active.load()) return;
+    std::unique_lock lk(g_user_select_mu);
+    if (!g_user_select_active.load()) return;
+    g_user_select.last_frame_ns = plat::monotonic_ns();
+    const ImGuiIO& io = ImGui::GetIO();
+    const float sc = std::clamp(h / 720.0f, 0.75f, 4.0f);
+    const bool pt = (menu_language() == 13);
+
+    static uint64_t prev_pad = 0;
+    const uint64_t pad_now = g_pad_buttons.load();
+    const bool appearing = g_user_select.focus_window;
+    g_user_select.focus_window = false;
+    if (appearing) {
+        prev_pad = pad_now;
+        ImGui::SetNextWindowFocus();
+    }
+    const uint64_t pad_pressed = pad_now & ~prev_pad;
+    prev_pad = pad_now;
+
+    ImGui::GetBackgroundDrawList()->AddRectFilled({0, 0}, io.DisplaySize, IM_COL32(4, 2, 10, 175));
+    ImGui::SetNextWindowPos({io.DisplaySize.x * 0.5f, io.DisplaySize.y * 0.5f}, ImGuiCond_Always, {0.5f, 0.5f});
+    ImGui::SetNextWindowSize({std::min(460.0f * sc, io.DisplaySize.x * 0.90f), 0.0f}, ImGuiCond_Always);
+    const ImGuiWindowFlags wf = ImGuiWindowFlags_NoResize | ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoCollapse |
+                                ImGuiWindowFlags_NoSavedSettings;
+    bool finish = false;
+    UserSelectAction action = UserSelectAction::Cancel;
+    uint64_t picked_lo = 0, picked_hi = 0;
+
+    const char* title = pt ? "Selecionar Perfil###user_select" : "Select Profile###user_select";
+    if (ImGui::Begin(title, nullptr, wf)) {
+        ImGui::Spacing();
+        bool any_selectable = false;
+        for (const auto& u : g_user_select.users) {
+            if (!u.disabled) {
+                any_selectable = true;
+                break;
+            }
+        }
+        if (!any_selectable) {
+            ImGui::TextWrapped("%s", pt
+                ? "Nenhum outro perfil disponível. Continue como Convidado ou crie um novo perfil."
+                : "No other local profiles available. Continue as Guest or create a new profile.");
+            ImGui::Spacing();
+        }
+
+        const float btn_h = 38.0f * sc;
+        bool focused_first = false;
+        for (size_t i = 0; i < g_user_select.users.size(); ++i) {
+            const auto& u = g_user_select.users[i];
+            ImGui::PushID(int(i));
+            if (u.disabled) {
+                ImGui::BeginDisabled();
+                std::string lbl = u.name + (pt ? "  (Em uso)" : "  (In use)");
+                ImGui::Button(lbl.c_str(), {-1.0f, btn_h});
+                ImGui::EndDisabled();
+            } else {
+                if (ImGui::Button(u.name.c_str(), {-1.0f, btn_h})) {
+                    finish = true;
+                    action = UserSelectAction::Selected;
+                    picked_lo = u.lo;
+                    picked_hi = u.hi;
+                }
+                if (appearing && !focused_first) {
+                    focused_first = true;
+                    ImGui::SetItemDefaultFocus();
+                    ImGui::SetKeyboardFocusHere(-1);
+                }
+            }
+            ImGui::PopID();
+        }
+
+        ImGui::Spacing();
+        ImGui::Separator();
+        ImGui::Spacing();
+
+        if (g_user_select.allow_create) {
+            if (ImGui::Button(pt ? "+ Criar Novo Perfil" : "+ Create New Profile", {-1.0f, btn_h})) {
+                finish = true;
+                action = UserSelectAction::CreateNew;
+            }
+        }
+
+        if (ImGui::Button(pt ? "Continuar como Convidado" : "Continue as Guest", {-1.0f, btn_h})) {
+            finish = true;
+            action = UserSelectAction::Cancel;
+        }
+        if (appearing && !focused_first) {
+            ImGui::SetItemDefaultFocus();
+            ImGui::SetKeyboardFocusHere(-1);
+        }
+
+        if (ImGui::IsKeyPressed(ImGuiKey_Escape) || (pad_pressed & plat::kB)) {
+            finish = true;
+            action = UserSelectAction::Cancel;
+        }
+
+        ImGui::Spacing();
+        ImGui::TextDisabled("%s", pt
+            ? "A / Clique: Selecionar  |  B / Esc: Continuar como Convidado"
+            : "A / Click: Select  |  B / Esc: Continue as Guest");
+        ImGui::Spacing();
+    }
+    ImGui::End();
+
+    if (finish) {
+        g_drain_buttons.store(pad_now & (plat::kA | plat::kB), std::memory_order_relaxed);
+        g_user_select.action = action;
+        g_user_select.selected_lo = picked_lo;
+        g_user_select.selected_hi = picked_hi;
+        g_user_select.done = true;
+        g_user_select_active.store(false);
+        lk.unlock();
+        g_user_select_cv.notify_all();
+    }
+}
+
+UserSelectAction show_user_selector(const std::vector<UserSelectEntry>& users, bool allow_create,
+                                    uint64_t& out_lo, uint64_t& out_hi) {
+    if (!enabled() || plat::headless()) return UserSelectAction::Cancel;
+    std::unique_lock lk(g_user_select_mu);
+    g_user_select.done = false;
+    g_user_select.focus_window = true;
+    g_user_select.allow_create = allow_create;
+    g_user_select.action = UserSelectAction::Cancel;
+    g_user_select.users = users;
+    g_user_select.selected_lo = 0;
+    g_user_select.selected_hi = 0;
+    g_user_select.last_frame_ns = plat::monotonic_ns();
+    g_user_select_active.store(true);
+    while (!g_user_select.done) {
+        g_user_select_cv.wait_for(lk, std::chrono::milliseconds(16));
+        if (g_user_select.done) break;
+        const uint64_t now = plat::monotonic_ns();
+        if (now - g_user_select.last_frame_ns > 50'000'000ull) {
+            lk.unlock();
+            nvn::present_ui_frame();
+            lk.lock();
+        }
+    }
+    const UserSelectAction act = g_user_select.action;
+    if (act == UserSelectAction::Selected) {
+        out_lo = g_user_select.selected_lo;
+        out_hi = g_user_select.selected_hi;
+    }
+    return act;
+}
+
 void notify(const char* text) { ui::notify(text); }
 void notify_screenshot(const uint8_t* rgba, int w, int h) { ui::notify_screenshot(rgba, w, h); }
 
@@ -1129,7 +1297,7 @@ ImDrawData* build_frame(uint32_t w, uint32_t h) {
     // B on a controller backs out: inside a dropdown or an edit ImGui handles it; at the top it closes the menu.
     static uint64_t previous_pad = 0;
     const uint64_t pad = g_pad_buttons.load();
-    if (g_open && (pad & ~previous_pad & plat::kB) && !g_swkbd_active.load() &&
+    if (g_open && (pad & ~previous_pad & plat::kB) && !g_swkbd_active.load() && !g_user_select_active.load() &&
         !crash_recovery::has_pending_crash() && g_capture < 0 && g_pad_capture_action.load() < 0 &&
         !ImGui::IsAnyItemActive() && !ImGui::IsPopupOpen("", ImGuiPopupFlags_AnyPopup))
         set_open(false, "B");
@@ -1166,6 +1334,7 @@ ImDrawData* build_frame(uint32_t w, uint32_t h) {
         if (open && !still_open) set_open(false, "menu"), g_capture = -1;
     }
     if (g_swkbd_active.load()) draw_swkbd(float(h));
+    if (g_user_select_active.load()) draw_user_selector(float(h));
     if (crash_recovery::has_pending_crash()) draw_crash_modal(float(h));
     ui::draw_notices(float(h));
     ImGui::Render();

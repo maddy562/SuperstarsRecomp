@@ -102,6 +102,17 @@ void notify_screenshot(const uint8_t* rgba, int w, int h);  // top-right preview
 // Opens a centered ImGui text-entry modal and blocks until confirmed (returns true) or cancelled (false).
 bool show_swkbd(const std::string& title, const std::string& initial_utf8, size_t max_chars, std::string& out_utf8);
 
+// ---- profile selector (nn::account::ShowUserSelector, callable from any guest thread) ----
+struct UserSelectEntry {
+    uint64_t lo = 0;
+    uint64_t hi = 0;
+    std::string name;
+    bool disabled = false;  // already selected by another player
+};
+enum class UserSelectAction { Cancel = 0, Selected = 1, CreateNew = 2 };
+UserSelectAction show_user_selector(const std::vector<UserSelectEntry>& users, bool allow_create,
+                                    uint64_t& out_lo, uint64_t& out_hi);
+
 // ---- rendering (the presenting thread, GPU lock held) ----
 // Draws into swapchain image `index` (in PRESENT_SRC layout, left in it). `images` are the swapchain's images; a
 // change re-makes the framebuffers. False when nothing was drawn.

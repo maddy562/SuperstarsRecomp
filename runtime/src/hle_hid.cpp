@@ -15,6 +15,7 @@
 #include <nx/runtime.h>
 
 #include "ipc.h"
+#include "kernel.h"
 #include "overlay/overlay.h"
 #include "platform.h"
 #include "play.h"
@@ -28,6 +29,27 @@ using namespace plat;
 constexpr uint32_t kStyleFullKey = 1u << 0;
 uint64_t g_sampling = 0;
 std::atomic<uint64_t> g_last_buttons{0};  // hid_buttons()
+
+std::mutex g_style_ev_mu;
+std::array<std::shared_ptr<EventState>, 4> g_style_events;
+std::array<bool, 4> g_style_connected{};
+
+void sync_style_set_events() {
+#if (defined(__linux__) && !defined(__ANDROID__)) || defined(_WIN32)
+    std::lock_guard lk(g_style_ev_mu);
+    bool changed = false;
+    for (uint32_t i = 0; i < 4; ++i) {
+        const bool now = player_connected(i);
+        if (g_style_events[i] && now != g_style_connected[i]) {
+            g_style_connected[i] = now;
+            g_style_events[i]->signaled = true;
+            changed = true;
+            log("hid: style set event signalled for id %#x (%s)", i, now ? "connected" : "disconnected");
+        }
+    }
+    if (changed) notify_all();
+#endif
+}
 
 // Scripted input for automated runs: NX_INPUT="3300:A,3900:A,4200:Down" holds the button for 8 frames from the
 // given presented frame.
@@ -92,6 +114,7 @@ PadState read(unsigned player = 0) {
 void GetNpadState(CPU& c) {
     uint64_t out = c.x[0];
     uint32_t id = ld<uint32_t>(c.x[1]);
+    if (id == 0) sync_style_set_events();
     std::memset(reinterpret_cast<void*>(out), 0, 0x28);
     st<int64_t>(out, int64_t(++g_sampling));
     {
@@ -203,9 +226,39 @@ void GetNpadStyleSet(CPU& c) {
 }
 
 void BindNpadStyleSetUpdateEvent(CPU& c) {  // (const u32& id, SystemEventType*, EventClearMode)
-    uint64_t create = find_symbol("_ZN2nn2os17CreateSystemEventEPNS0_15SystemEventTypeENS0_14EventClearModeEb");
     uint64_t ev = c.x[1], mode = c.x[2];
     uint32_t id = ld<uint32_t>(c.x[0]);
+    uint64_t attach = find_symbol("_ZN2nn2os17AttachSystemEventEPNS0_15SystemEventTypeEjbjbNS0_14EventClearModeE");
+    if (id < 4 && attach) {
+        auto st = std::make_shared<EventState>();
+        st->signaled = true;
+        auto r = std::make_shared<KEvent>(), w = std::make_shared<KEvent>();
+        r->state = w->state = st;
+        uint32_t hr = handle_add(r), hw = handle_add(w);
+        {
+            std::lock_guard lk(g_style_ev_mu);
+            g_style_events[id] = st;
+#if (defined(__linux__) && !defined(__ANDROID__)) || defined(_WIN32)
+            g_style_connected[id] = player_connected(id);
+#else
+            g_style_connected[id] = (id == 0);
+#endif
+        }
+        uint64_t saved[8];
+        for (int k = 0; k < 8; k++) saved[k] = c.x[k];
+        c.x[0] = ev;
+        c.x[1] = hr;
+        c.x[2] = 1;
+        c.x[3] = hw;
+        c.x[4] = 1;
+        c.x[5] = mode;
+        call(c, attach);
+        for (int k = 0; k < 8; k++) c.x[k] = saved[k];
+        notify_all();
+        log("hid: style set event bound for id %#x, signalled (hot-plug enabled)", id);
+        return;
+    }
+    uint64_t create = find_symbol("_ZN2nn2os17CreateSystemEventEPNS0_15SystemEventTypeENS0_14EventClearModeEb");
     c.x[0] = ev;
     c.x[1] = mode;
     c.x[2] = 0;
@@ -324,10 +377,23 @@ ServiceRegistrar r_hid("hid", [] {
     return s;
 });
 void ShowControllerSupport(CPU& c) {                     // (ControllerSupportResultInfo*, const Arg&)
+    sync_style_set_events();
     int count = 1;
 #if (defined(__linux__) && !defined(__ANDROID__)) || defined(_WIN32)
     const int max_players = c.x[1] ? std::clamp<int>(ld<int8_t>(c.x[1] + 1), 1, 4) : 4;
     while (count < max_players && player_connected(unsigned(count))) ++count;
+    {
+        std::lock_guard lk(g_style_ev_mu);
+        bool signaled = false;
+        for (int i = 0; i < count; ++i) {
+            if (g_style_events[size_t(i)]) {
+                g_style_connected[size_t(i)] = true;
+                g_style_events[size_t(i)]->signaled = true;
+                signaled = true;
+            }
+        }
+        if (signaled) notify_all();
+    }
 #endif
     log("hid: controller support selects %d players", count);
     st<int8_t>(c.x[0], int8_t(count));

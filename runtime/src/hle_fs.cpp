@@ -238,7 +238,21 @@ void EnsureSaveData(CPU& c) { c.x[0] = kOk; }
 void MountSaveData(CPU& c) {
     std::lock_guard lk(g_fs);
     std::string name = cstr(c.x[0]);
-    mount(name, profiles::save_path(data_root(), profiles::current()));
+    profiles::User target = profiles::current();
+    if (c.x[1]) {
+        const uint64_t lo = ld<uint64_t>(c.x[1]);
+        const uint64_t hi = ld<uint64_t>(c.x[1] + 8);
+        if ((lo || hi) && (lo != target.lo || hi != target.hi)) {
+            const profiles::Database db = profiles::load(data_root());
+            for (const auto& u : db.users) {
+                if (u.lo == lo && u.hi == hi) {
+                    target = u;
+                    break;
+                }
+            }
+        }
+    }
+    mount(name, profiles::save_path(data_root(), target));
     c.x[0] = kOk;
 }
 

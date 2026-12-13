@@ -37,7 +37,7 @@ struct Pass {
 Pass g_easu, g_nis, g_rcas;
 VkSampler g_sampler = VK_NULL_HANDLE;
 VkDescriptorPool g_pool = VK_NULL_HANDLE;
-GpuImage g_mid, g_out;  // upscaler's output, RCAS's output (the window's size, RGBA8)
+GpuImage g_mid, g_mid_srgb, g_out;  // upscaler's output, sRGB blit intermediate (CAS), RCAS's output
 VkExtent2D g_extent{};
 // Per-frame ring sets for EASU, NIS, and 1:1 direct RCAS so no descriptor set is updated while in flight.
 constexpr uint32_t kRing = 16;
@@ -46,6 +46,7 @@ VkDescriptorSet g_nis_sets[kRing] = {};
 VkDescriptorSet g_rcas_direct_sets[kRing] = {};
 uint32_t g_easu_next = 0;
 VkDescriptorSet g_rcas_set = VK_NULL_HANDLE;
+VkDescriptorSet g_rcas_srgb_set = VK_NULL_HANDLE;
 // UNORM views of sRGB sources (FSR/NIS/CAS work on the stored values), by image and its own view.
 std::map<std::pair<VkImage, VkImageView>, VkImageView> g_unorm_views;
 bool g_failed = false;
@@ -122,16 +123,18 @@ bool init() {
     return true;
 }
 
-bool make_image(GpuImage& img, VkExtent2D e) {
+bool make_image(GpuImage& img, VkExtent2D e, bool srgb_blit = false) {
     VkDevice d = vk_device();
     VkImageCreateInfo ci{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
+    ci.flags = srgb_blit ? VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT : 0;
     ci.imageType = VK_IMAGE_TYPE_2D;
-    ci.format = VK_FORMAT_R8G8B8A8_UNORM;
+    ci.format = srgb_blit ? VK_FORMAT_R8G8B8A8_SRGB : VK_FORMAT_R8G8B8A8_UNORM;
     ci.extent = {e.width, e.height, 1};
     ci.mipLevels = ci.arrayLayers = 1;
     ci.samples = VK_SAMPLE_COUNT_1_BIT;
-    ci.usage = VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT |
-               VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+    ci.usage = srgb_blit ? (VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT)
+                         : (VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT |
+                            VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT);
     if (p_vkCreateImage(d, &ci, nullptr, &img.image) != VK_SUCCESS) return false;
     VkMemoryRequirements req{};
     p_vkGetImageMemoryRequirements(d, img.image, &req);
@@ -143,7 +146,8 @@ bool make_image(GpuImage& img, VkExtent2D e) {
     VkImageViewCreateInfo vi{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};
     vi.image = img.image;
     vi.viewType = VK_IMAGE_VIEW_TYPE_2D;
-    vi.format = ci.format;
+    // UNORM view for srgb_blit so RCAS samples the sRGB-encoded values directly without double-gamma decoding.
+    vi.format = VK_FORMAT_R8G8B8A8_UNORM;
     vi.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
     if (p_vkCreateImageView(d, &vi, nullptr, &img.view) != VK_SUCCESS) return false;
     img.format = ci.format;
@@ -189,17 +193,21 @@ void write_set(VkDescriptorSet set, VkImageView sampled, VkImageLayout sampled_l
 bool ensure_size(VkExtent2D e) {
     if (g_mid.image && e.width == g_extent.width && e.height == g_extent.height) return true;
     p_vkDeviceWaitIdle(vk_device());
-    drop_image(g_mid), drop_image(g_out);
+    drop_image(g_mid), drop_image(g_mid_srgb), drop_image(g_out);
     p_vkResetDescriptorPool(vk_device(), g_pool, 0);
     for (VkDescriptorSet& set : g_easu_sets) set = VK_NULL_HANDLE;
     for (VkDescriptorSet& set : g_nis_sets) set = VK_NULL_HANDLE;
     for (VkDescriptorSet& set : g_rcas_direct_sets) set = VK_NULL_HANDLE;
-    g_rcas_set = VK_NULL_HANDLE;
+    g_rcas_set = VK_NULL_HANDLE, g_rcas_srgb_set = VK_NULL_HANDLE;
     if (!make_image(g_mid, e) || !make_image(g_out, e)) {
         log("nvn/vk: upscaler images for %ux%u failed", e.width, e.height);
-        drop_image(g_mid), drop_image(g_out);
+        drop_image(g_mid), drop_image(g_mid_srgb), drop_image(g_out);
         return false;
     }
+    if (make_image(g_mid_srgb, e, true))
+        g_rcas_srgb_set = make_set(g_rcas, g_mid_srgb.view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, g_out.view);
+    else
+        drop_image(g_mid_srgb);
     g_rcas_set = make_set(g_rcas, g_mid.view, VK_IMAGE_LAYOUT_GENERAL, g_out.view);
     for (VkDescriptorSet& set : g_easu_sets)
         if (!(set = make_set(g_easu, g_mid.view, VK_IMAGE_LAYOUT_GENERAL, g_mid.view))) return false;
@@ -302,17 +310,26 @@ bool fsr_record(VkCommandBuffer cb, GpuImage& src, GpuImage& dst, VkExtent2D ext
         p_vkCmdPushConstants(cb, g_rcas.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof rcas, rcas);
         p_vkCmdDispatch(cb, gx, gy, 1);
     } else {
+        VkDescriptorSet rcas_set = g_rcas_set;
         if (mode == 3) {
-            // CAS Sharpening on upscaled output: clean hardware bilinear stretch into g_mid, then RCAS.
+            // CAS Sharpening on upscaled output: clean hardware bilinear stretch into g_mid (or g_mid_srgb when src
+            // is _SRGB so vkCmdBlitImage preserves sRGB gamma instead of decoding sRGB->linear), then RCAS.
+            const bool src_srgb = src.format == VK_FORMAT_R8G8B8A8_SRGB || src.format == VK_FORMAT_B8G8R8A8_SRGB;
+            GpuImage& mid_dst = (src_srgb && g_mid_srgb.image && g_rcas_srgb_set) ? g_mid_srgb : g_mid;
             transition(cb, src, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
-            transition(cb, g_mid, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+            transition(cb, mid_dst, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
             VkImageBlit up{};
             up.srcSubresource = up.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
             up.srcOffsets[1] = {int32_t(src.width), int32_t(src.height), 1};
             up.dstOffsets[1] = {int32_t(fit.width), int32_t(fit.height), 1};
-            p_vkCmdBlitImage(cb, src.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, g_mid.image,
+            p_vkCmdBlitImage(cb, src.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, mid_dst.image,
                              VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &up, VK_FILTER_LINEAR);
-            transition(cb, g_mid, VK_IMAGE_LAYOUT_GENERAL);
+            if (&mid_dst == &g_mid_srgb) {
+                transition(cb, g_mid_srgb, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+                rcas_set = g_rcas_srgb_set;
+            } else {
+                transition(cb, g_mid, VK_IMAGE_LAYOUT_GENERAL);
+            }
             transition(cb, g_out, VK_IMAGE_LAYOUT_GENERAL);
         } else {
             transition(cb, src, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
@@ -359,7 +376,7 @@ bool fsr_record(VkCommandBuffer cb, GpuImage& src, GpuImage& dst, VkExtent2D ext
         AU1 rcas[4] = {};
         FsrRcasCon(rcas, g_sharpness.load());
         p_vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, g_rcas.pipeline);
-        p_vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_COMPUTE, g_rcas.layout, 0, 1, &g_rcas_set, 0, nullptr);
+        p_vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_COMPUTE, g_rcas.layout, 0, 1, &rcas_set, 0, nullptr);
         p_vkCmdPushConstants(cb, g_rcas.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof rcas, rcas);
         p_vkCmdDispatch(cb, gx, gy, 1);
     }
@@ -414,12 +431,12 @@ void fsr_release() {
         if (v) p_vkDestroyImageView(vk_device(), v, nullptr);
     g_unorm_views.clear();
     if (!g_mid.image) return;
-    drop_image(g_mid), drop_image(g_out);
+    drop_image(g_mid), drop_image(g_mid_srgb), drop_image(g_out);
     if (g_pool) p_vkResetDescriptorPool(vk_device(), g_pool, 0);
     for (VkDescriptorSet& set : g_easu_sets) set = VK_NULL_HANDLE;
     for (VkDescriptorSet& set : g_nis_sets) set = VK_NULL_HANDLE;
     for (VkDescriptorSet& set : g_rcas_direct_sets) set = VK_NULL_HANDLE;
-    g_rcas_set = VK_NULL_HANDLE, g_extent = {};
+    g_rcas_set = VK_NULL_HANDLE, g_rcas_srgb_set = VK_NULL_HANDLE, g_extent = {};
 }
 
 }  // namespace nx::nvn
