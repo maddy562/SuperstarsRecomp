@@ -329,9 +329,24 @@ GpuImage* fxaa_record(VkCommandBuffer cb, GpuImage& src) {
     return &g_out;
 }
 
+void fxaa_forget_image(VkImage image) {
+    if (!image) return;
+    for (auto it = g_unorm_views.begin(); it != g_unorm_views.end();) {
+        if (it->first.first == image) {
+            if (it->second) p_vkDestroyImageView(vk_device(), it->second, nullptr);
+            it = g_unorm_views.erase(it);
+        } else {
+            ++it;
+        }
+    }
+}
+
 void fxaa_release() {
-    if (!g_out.image && !g_edges.image && !g_weights.image) return;
+    if (!g_out.image && !g_edges.image && !g_weights.image && g_unorm_views.empty()) return;
     p_vkDeviceWaitIdle(vk_device());
+    for (auto& [k, v] : g_unorm_views)
+        if (v) p_vkDestroyImageView(vk_device(), v, nullptr);
+    g_unorm_views.clear();
     drop_output();
 }
 

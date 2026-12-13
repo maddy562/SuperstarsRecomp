@@ -816,6 +816,20 @@ bool is_supported_8bit(VkFormat fmt) {
 
 void temporal_set_depth(GpuImage* depth) { g_depth_hint.store(depth, std::memory_order_relaxed); }
 
+void temporal_forget_image(const GpuImage& img) {
+    GpuImage* expected = const_cast<GpuImage*>(&img);
+    g_depth_hint.compare_exchange_strong(expected, nullptr, std::memory_order_relaxed);
+    if (!img.image) return;
+    for (auto it = g_unorm_views.begin(); it != g_unorm_views.end();) {
+        if (it->first.first == img.image) {
+            if (it->second) p_vkDestroyImageView(vk_device(), it->second, nullptr);
+            it = g_unorm_views.erase(it);
+        } else {
+            ++it;
+        }
+    }
+}
+
 bool temporal_dlss_available() {
 #if (defined(NX_HAVE_DLSS) || defined(NX_HAVE_DLSS_DYN)) && defined(_WIN32)
     return !g_dlss_failed;

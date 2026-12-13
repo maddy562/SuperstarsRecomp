@@ -478,6 +478,15 @@ void frame_gen_cancel_pending() {
     g_mid_pending = false;
 }
 
+void frame_gen_forget_image(VkImage image) {
+    if (!image) return;
+    auto it = g_unorm_views.find(image);
+    if (it != g_unorm_views.end()) {
+        if (it->second) p_vkDestroyImageView(vk_device(), it->second, nullptr);
+        g_unorm_views.erase(it);
+    }
+}
+
 void frame_gen_release() {
     frame_gen_cancel_pending();
     g_hist_count = 0;

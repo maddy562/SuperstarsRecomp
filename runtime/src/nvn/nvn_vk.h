@@ -75,9 +75,11 @@ bool fsr_active();
 bool fsr_record(VkCommandBuffer cb, GpuImage& src, GpuImage& dst, VkExtent2D extent, const int32_t* crop,
                 bool allow_temporal = true);
 GpuImage* fsr_output();  // the last upscaled image, for frame dumps with NX_DUMP_FSR=1 (else null)
+void fsr_forget_image(VkImage image);
 void fsr_release();      // the swapchain goes away
 // nvn_temporal.cpp: Temporal upscaling & Native AA (AMD FSR 3.1.4 + NVIDIA DLSS / DLAA).
 void temporal_set_depth(GpuImage* depth);
+void temporal_forget_image(const GpuImage& img);
 bool temporal_upscale_record(VkCommandBuffer cb, int mode, float sharpness_stops, GpuImage& src, GpuImage& dst,
                              VkExtent2D extent, int32_t dx0, int32_t dy0, VkExtent2D fit);
 void temporal_release();
@@ -87,6 +89,7 @@ bool temporal_fsr3_available();
 void set_fxaa(bool on);
 void set_aa_mode(int mode);
 GpuImage* fxaa_record(VkCommandBuffer cb, GpuImage& src);  // the anti-aliased image, or null (off, or not RGBA8)
+void fxaa_forget_image(VkImage image);
 void fxaa_release();
 // nvn_framegen.cpp: 2x GPU optical-flow frame generation (60 FPS -> 120 FPS; NX_FRAME_GEN=0|1).
 // Uses a 3-frame GPU history ring (N-2/N-1/N) + dedicated 8.33 ms async half-frame presenter thread so the
@@ -99,6 +102,7 @@ GpuImage* frame_gen_interpolate(VkCommandBuffer cb);              // interpolate
 bool frame_gen_begin_mid_cb(VkCommandBuffer& cb, VkFence& fence, VkSemaphore& acq, VkSemaphore& ren);
 void frame_gen_schedule_mid(uint64_t due_ns, void (*present_cb)());
 void frame_gen_cancel_pending();
+void frame_gen_forget_image(VkImage image);
 void frame_gen_release();
 bool precompile_shaders_now();
 

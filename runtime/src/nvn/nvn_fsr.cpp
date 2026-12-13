@@ -394,10 +394,26 @@ GpuImage* fsr_output() {
     return dump && g_out.image ? &g_out : nullptr;
 }
 
+void fsr_forget_image(VkImage image) {
+    if (!image) return;
+    for (auto it = g_unorm_views.begin(); it != g_unorm_views.end();) {
+        if (it->first.first == image) {
+            if (it->second) p_vkDestroyImageView(vk_device(), it->second, nullptr);
+            it = g_unorm_views.erase(it);
+        } else {
+            ++it;
+        }
+    }
+}
+
 void fsr_release() {
     temporal_release();
-    if (!g_mid.image) return;
+    if (!g_mid.image && g_unorm_views.empty()) return;
     p_vkDeviceWaitIdle(vk_device());
+    for (auto& [k, v] : g_unorm_views)
+        if (v) p_vkDestroyImageView(vk_device(), v, nullptr);
+    g_unorm_views.clear();
+    if (!g_mid.image) return;
     drop_image(g_mid), drop_image(g_out);
     if (g_pool) p_vkResetDescriptorPool(vk_device(), g_pool, 0);
     for (VkDescriptorSet& set : g_easu_sets) set = VK_NULL_HANDLE;

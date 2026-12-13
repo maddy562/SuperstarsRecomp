@@ -1708,6 +1708,10 @@ void forget_image_views(const GpuImage& img) {
     for (ViewHit& h : g_view_hits)
         if (std::get<0>(h.key) == img.image) h = {};
     drop(g_attachment_views, std::make_tuple(img.image, 0u, 0u, VkFormat(0)));
+    temporal_forget_image(img);
+    fsr_forget_image(img.image);
+    fxaa_forget_image(img.image);
+    frame_gen_forget_image(img.image);
 }
 
 }  // namespace nx::nvn
