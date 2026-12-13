@@ -21,6 +21,17 @@
 
 ---
 
+> [!NOTE]
+> **About this fork (`v0.5.2` GPU Hang Fixes):** This fork of [Buguinha0202/SuperstarsRecomp](https://github.com/Buguinha0202/SuperstarsRecomp) packages a ready-to-download build with fixes for the widespread `v0.5.1` `VK_ERROR_DEVICE_LOST` / GPU hang crashes (issues #7, #9–#14, #18–#21):
+> - Includes upstream commit `85c5db2` fixing the `120×68` tiled light-list storage image (aliasing, integer storage-image SPIR-V patching, shader barriers, pixel interlock, persistent fragment SSBOs, and unscaled tile grid) that previously allowed corrupted tile headers to trigger a 16.7M-iteration fragment shader loop.
+> - Fixes a temporal upscaler `g_depth_hint` use-after-free during minigame/scene transitions (`nvn_temporal.cpp`, `nvn_pipeline.cpp`).
+> - Cleans up cached `g_unorm_views` on image destruction/release (`nvn_fsr.cpp`, `nvn_fxaa.cpp`, `nvn_framegen.cpp`, `nvn_temporal.cpp`) to prevent stale views after live resolution changes (#13).
+> - Raises per-type Vulkan descriptor pool limits (`nvn_vk.cpp`) to prevent pool exhaustion on heavy coalesced frames (#20).
+>
+> *Upgrading from `v0.5.1`? Delete `data/pipeline_keys_*.bin` and `data/pipeline_cache*.bin` so shaders recompile cleanly.*
+
+---
+
 ## Overview
 
 **SuperstarsRecomp** statically recompiles *Mario Party Superstars*' AArch64 Switch binaries (`main`, `subsdk0`, `subsdk1`, `sdk`, and every dynamic `.nro` board, menu, and minigame module) into native x86-64 C++ libraries, paired with a custom Vulkan NVN graphics backend, HLE Switch OS layer, built-in Online Lobby & LAN multiplayer, and an integrated HD launcher.
