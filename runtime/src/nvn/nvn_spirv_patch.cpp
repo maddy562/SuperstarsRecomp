@@ -482,6 +482,105 @@ bool init_vertex_outputs(const std::vector<uint32_t>& in, std::vector<uint32_t>&
     return true;
 }
 
+// Unpopulated bindless descriptor arrays (e.g. fp_*_cb0_40000000[4096] in MPS lit shaders): nvn_sets.cpp writes only
+// element [0] (a dummy image/sampler), so indexing element >= 1 reads uninitialized Vulkan descriptor memory and
+// triggers GPU MMU page faults (nvlddmkm Event ID 153 / VK_ERROR_DEVICE_LOST), while each 4096-element binding also
+// consumes 4096 descriptor pool slots per set. Collapse UniformConstant image/sampler descriptor arrays to length 1
+// and rewrite OpAccessChain indices into them to constant 0 (matching program_layout()'s descriptorCount = 1).
+bool collapse_descriptor_arrays(const std::vector<uint32_t>& in, std::vector<uint32_t>& out) {
+    if (in.size() < 5) return false;
+    std::vector<Inst> insts;
+    for (size_t i = 5; i < in.size();) {
+        uint32_t len = in[i] >> 16;
+        if (!len || i + len > in.size()) return false;
+        insts.push_back({i, in[i] & 0xffff, len});
+        i += len;
+    }
+    constexpr uint32_t kOpTypeImage = 25, kOpTypeSampler = 26, kOpTypeSampledImage = 27, kOpTypeArray = 28,
+                       kOpTypeRuntimeArray = 29, kOpConstant = 43, kStorageUniformConstant = 0;
+    std::set<uint32_t> desc_elems;
+    std::map<uint32_t, uint32_t> arr_elem, rt_arr_elem, ptr_pointee;
+    uint32_t u32_type = 0;
+    size_t u32_type_idx = SIZE_MAX, first_arr_idx = SIZE_MAX;
+    for (size_t k = 0; k < insts.size(); ++k) {
+        const Inst& n = insts[k];
+        const uint32_t* w = &in[n.at];
+        if (n.op == OpTypeInt && n.len == 4 && w[2] == 32 && w[3] == 0 && !u32_type) {
+            u32_type = w[1];
+            u32_type_idx = k;
+        } else if ((n.op == kOpTypeImage || n.op == kOpTypeSampler || n.op == kOpTypeSampledImage) && n.len >= 2) {
+            desc_elems.insert(w[1]);
+        } else if (n.op == kOpTypeArray && n.len == 4) {
+            arr_elem[w[1]] = w[2];
+            if (first_arr_idx == SIZE_MAX) first_arr_idx = k;
+        } else if (n.op == kOpTypeRuntimeArray && n.len == 3) {
+            rt_arr_elem[w[1]] = w[2];
+            if (first_arr_idx == SIZE_MAX) first_arr_idx = k;
+        } else if (n.op == OpTypePointer && n.len == 4 && w[2] == kStorageUniformConstant) {
+            ptr_pointee[w[1]] = w[3];
+        }
+    }
+    std::set<uint32_t> target_arrays, target_vars;
+    for (const Inst& n : insts) {
+        if (n.op != OpVariable || n.len < 4) continue;
+        const uint32_t* w = &in[n.at];
+        if (w[3] != kStorageUniformConstant) continue;
+        auto pit = ptr_pointee.find(w[1]);
+        if (pit == ptr_pointee.end()) continue;
+        uint32_t pointee = pit->second;
+        if (auto it = arr_elem.find(pointee); it != arr_elem.end() && desc_elems.count(it->second)) {
+            target_arrays.insert(pointee);
+            target_vars.insert(w[2]);
+        } else if (auto it = rt_arr_elem.find(pointee); it != rt_arr_elem.end() && desc_elems.count(it->second)) {
+            target_arrays.insert(pointee);
+            target_vars.insert(w[2]);
+        }
+    }
+    if (target_vars.empty()) return false;
+    if (u32_type != 0 && first_arr_idx < u32_type_idx) return false;
+
+    uint32_t bound = in[3];
+    const bool need_u32_type = u32_type == 0;
+    if (need_u32_type) u32_type = bound++;
+    const uint32_t id_zero = bound++;
+    const uint32_t id_one = bound++;
+
+    out.assign(in.begin(), in.begin() + 5);
+    out.reserve(in.size() + 16);
+    bool emitted_consts = false;
+    auto emit_consts = [&]() {
+        if (emitted_consts) return;
+        emitted_consts = true;
+        if (need_u32_type) out.insert(out.end(), {(4u << 16) | OpTypeInt, u32_type, 32u, 0u});
+        out.insert(out.end(), {(4u << 16) | kOpConstant, u32_type, id_zero, 0u});
+        out.insert(out.end(), {(4u << 16) | kOpConstant, u32_type, id_one, 1u});
+    };
+
+    for (size_t k = 0; k < insts.size(); ++k) {
+        const Inst& n = insts[k];
+        const uint32_t* w = &in[n.at];
+        if (need_u32_type && k == first_arr_idx) emit_consts();
+        if (n.op == kOpTypeArray && n.len == 4 && target_arrays.count(w[1])) {
+            out.insert(out.end(), {(4u << 16) | kOpTypeArray, w[1], w[2], id_one});
+            continue;
+        }
+        if (n.op == kOpTypeRuntimeArray && n.len == 3 && target_arrays.count(w[1])) {
+            out.insert(out.end(), {(4u << 16) | kOpTypeArray, w[1], w[2], id_one});
+            continue;
+        }
+        if ((n.op == OpAccessChain || n.op == OpInBoundsAccessChain) && n.len >= 5 && target_vars.count(w[3])) {
+            std::vector<uint32_t> copy(w, w + n.len);
+            copy[4] = id_zero;
+            out.insert(out.end(), copy.begin(), copy.end());
+            continue;
+        }
+        out.insert(out.end(), w, w + n.len);
+        if (!need_u32_type && k == u32_type_idx) emit_consts();
+    }
+    out[3] = bound;
+    return true;
+}
+
 std::vector<uint32_t> patched_spirv(const ShaderInfo* s, const uint8_t* kinds, uint32_t unwritten, bool* int_inputs) {
     std::vector<uint32_t> code = s->spirv, next;  // each pass reads `code` and leaves its result in `next`
     bool is_int = kinds && patch_int_inputs(code, kinds, next);
@@ -500,6 +599,7 @@ std::vector<uint32_t> patched_spirv(const ShaderInfo* s, const uint8_t* kinds, u
             ok ? " read (0, 0, 0, 1)" : ", left as they are");
     }
     if (clamp_uniform_indices(code, next, nullptr)) code.swap(next);
+    if (collapse_descriptor_arrays(code, next)) code.swap(next);
     if (zero_function_locals(code, next)) code.swap(next);
     static const bool init_outputs = [] {
         const char* e = std::getenv("NX_INIT_VS_OUTPUTS");

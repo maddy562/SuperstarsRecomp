@@ -536,7 +536,10 @@ const ProgramLayout& program_layout(const std::vector<const ShaderInfo*>& stages
             auto& vb = sets[b.set][b.binding];
             vb.binding = b.binding;
             vb.descriptorType = VkDescriptorType(b.type);
-            vb.descriptorCount = std::max(1u, b.count);
+            const bool collapsed_array = (b.set == 2 || b.set == 3) && b.count != 1 &&
+                (b.type == DescriptorType::SampledImage || b.type == DescriptorType::Sampler ||
+                 b.type == DescriptorType::CombinedImageSampler || b.type == DescriptorType::StorageImage);
+            vb.descriptorCount = collapsed_array ? 1u : std::max(1u, b.count);
             vb.stageFlags |= stage_bit(s->stage);
         }
     ProgramLayout pl;

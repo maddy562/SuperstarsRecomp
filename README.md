@@ -22,13 +22,12 @@
 ---
 
 > [!NOTE]
-> **About this fork (`v0.5.2` GPU Hang Fixes):** This fork of [Buguinha0202/SuperstarsRecomp](https://github.com/Buguinha0202/SuperstarsRecomp) packages a ready-to-download build with fixes for the widespread `v0.5.1` `VK_ERROR_DEVICE_LOST` / GPU hang crashes (issues #7, #9–#14, #18–#21):
-> - Includes upstream commit `85c5db2` fixing the `120×68` tiled light-list storage image (aliasing, integer storage-image SPIR-V patching, shader barriers, pixel interlock, persistent fragment SSBOs, and unscaled tile grid) that previously allowed corrupted tile headers to trigger a 16.7M-iteration fragment shader loop.
-> - Fixes a temporal upscaler `g_depth_hint` use-after-free during minigame/scene transitions (`nvn_temporal.cpp`, `nvn_pipeline.cpp`).
-> - Cleans up cached `g_unorm_views` on image destruction/release (`nvn_fsr.cpp`, `nvn_fxaa.cpp`, `nvn_framegen.cpp`, `nvn_temporal.cpp`) to prevent stale views after live resolution changes (#13).
-> - Raises per-type Vulkan descriptor pool limits (`nvn_vk.cpp`) to prevent pool exhaustion on heavy coalesced frames (#20).
+> **About this fork (`v0.5.3` GPU Hang Fixes):** This fork of [Buguinha0202/SuperstarsRecomp](https://github.com/Buguinha0202/SuperstarsRecomp) packages ready-to-download builds fixing the `VK_ERROR_DEVICE_LOST` / GPU hang crashes in minigames and boards (issues #7, #9–#14, #18–#21):
+> - **Fixes uninitialized bindless descriptor array reads (`nvn_spirv_patch.cpp`, `nvn_pipeline.cpp`):** Lit MPS shaders declare five 4,096-element bindless arrays (`fp_*_cb0_40000000[4096]`), but only element `[0]` was written, causing GPU MMU page faults (`nvlddmkm Event ID 153` / `VK_ERROR_DEVICE_LOST`) whenever a light indexed `>= 1` and exhausting the descriptor pool (#20). Collapses unpopulated descriptor arrays to length `1` / index `0`.
+> - Includes upstream commit `85c5db2` fixing the `120×68` tiled light-list storage image (aliasing, integer storage-image patching, barriers, pixel interlock, persistent fragment SSBOs, and unscaled tile grid).
+> - Fixes the temporal upscaler `g_depth_hint` use-after-free (`nvn_temporal.cpp`, `nvn_pipeline.cpp`), cleans up cached `g_unorm_views` on image destruction/release (`nvn_fsr.cpp`, `nvn_fxaa.cpp`, `nvn_framegen.cpp`, `nvn_temporal.cpp`, #13), and increases per-type descriptor pool limits (`nvn_vk.cpp`).
 >
-> *Upgrading from `v0.5.1`? Delete `data/pipeline_keys_*.bin` and `data/pipeline_cache*.bin` so shaders recompile cleanly.*
+> *Upgrading from an earlier version? Delete `data/pipelines_*.bin` and `data/pipeline_keys_*.bin` so shaders recompile cleanly.*
 
 ---
 
